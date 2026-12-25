@@ -1,34 +1,31 @@
-# DNSE broker
+# Entrade Broker
 
+## Tài liệu tham khảo
 
-## Required Google credentials for Gmail
-Read Google API to get credentials.json & token.json
-https://developers.google.com/gmail/api/guides
+- Entrade API: https://services.entrade.com.vn/
 
-Read Entrade API
-https://services.entrade.com.vn/
-
-## Use
+## Sử dụng
 
 ```python
 from vnbrokers.entrade import Broker
 
 bearer_token = open("./entrade_token.txt").read().strip()
 
-broker = Broker(
+with Broker(
     symbol="VN30F2503",
     investor_id="00010011111",
     investor_account_id="00010011112",
     bearer_token=bearer_token,
-)
-broker.pull_deal_data()
-broker.open_long_deal(expected_price, order_type="MTL")
+    timeout=15.0,
+) as broker:
+    broker.pull_deal_data()
+    broker.set_qty(1)
+    broker.open_long_deal(1370.0, order_type="MTL")
 
-broker.open_short_deal(expected_price, order_type="MTL")
+    broker.pull_deal_data()
+    broker.set_force_stoploss(1364.0)
+    broker.set_take_profit(1390.0)
+    broker.set_risk_reward()
 
-broker.set_force_stoploss(1364)
-broker.set_take_profit(1390)
-broker.set_risk_reward()
-
-broker.close_all_open_deal(current_price)
+    broker.close_all_open_deal(1380.0)
 ```

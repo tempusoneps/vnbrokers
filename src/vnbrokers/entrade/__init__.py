@@ -1,161 +1,259 @@
+import logging
+from typing import Any
+
 import pandas as pd
 import requests
 
-from vnbrokers.base import BaseBroker, LONG_DEAL_TYPE, SHORT_DEAL_TYPE
+from vnbrokers.base import LONG_DEAL_TYPE, SHORT_DEAL_TYPE, BaseBroker
+from vnbrokers.exceptions import BrokerOrderError, BrokerValidationError
+from vnbrokers.http import DEFAULT_TIMEOUT, USER_AGENT, create_session, request_json
 
-USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/50.0.2661.102 Safari/537.36'
+logger = logging.getLogger(__name__)
+
 BANK_MARGIN_PORTFOLIO_ID = 123
+ENTRADE_BASE_URL = "https://services.entrade.com.vn"
 TRADING_FEE = 0.7
 
 
 class Broker(BaseBroker):
     TRADING_FEE = TRADING_FEE
 
-    def __init__(self, symbol, investor_id, investor_account_id, bearer_token, bank_margin_portfolio_id=None):
+    def __init__(
+        self,
+        symbol: str,
+        investor_id: str,
+        investor_account_id: str,
+        bearer_token: str,
+        bank_margin_portfolio_id: int | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        session: requests.Session | None = None,
+    ) -> None:
         super().__init__(symbol)
-        self.bankMarginPortfolioId = bank_margin_portfolio_id or BANK_MARGIN_PORTFOLIO_ID
-        self.investorId = investor_id
-        self.investorAccountId = investor_account_id
-        self.bearer_token = bearer_token
+        if not investor_id or not str(investor_id).strip():
+            raise BrokerValidationError("investor_id must be a non-empty string")
+        if not investor_account_id or not str(investor_account_id).strip():
+            raise BrokerValidationError("investor_account_id must be a non-empty string")
+        if not bearer_token or not str(bearer_token).strip():
+            raise BrokerValidationError("bearer_token must be a non-empty string")
+        if timeout <= 0:
+            raise BrokerValidationError("timeout must be positive")
 
-    def open_deal(self, deal_type, price, order_type="LO"):
-        if not self.qty:
-            self.qty = 1
-        url = "https://services.entrade.com.vn/entrade-api/derivative/orders"
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
+        self.bankMarginPortfolioId = (
+            bank_margin_portfolio_id
+            if bank_margin_portfolio_id is not None
+            else BANK_MARGIN_PORTFOLIO_ID
+        )
+        self.investorId = str(investor_id)
+        self.investorAccountId = str(investor_account_id)
+        self.bearer_token = bearer_token.strip()
+        self.timeout = timeout
+        self._owns_session = session is None
+        self.session = session or create_session()
+
+    def close(self) -> None:
+        if self._owns_session:
+            self.session.close()
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.bearer_token}",
         }
-        data = {
-            'symbol': self.symbol,
-            'side': deal_type,
-            'orderType': order_type,
-            'quantity': self.qty,
-            'bankMarginPortfolioId': self.bankMarginPortfolioId,
-            'investorId': self.investorId
+
+    def open_deal(self, deal_type: str, price: float, order_type: str = "LO") -> Any:
+        if deal_type not in (LONG_DEAL_TYPE, SHORT_DEAL_TYPE):
+            raise BrokerValidationError(f"Invalid deal_type: {deal_type!r}")
+        if price < 0:
+            raise BrokerValidationError("price must be >= 0")
+
+        effective_qty = self._resolve_qty()
+        self.qty = effective_qty
+
+        url = f"{ENTRADE_BASE_URL}/entrade-api/derivative/orders"
+        data: dict[str, Any] = {
+            "symbol": self.symbol,
+            "side": deal_type,
+            "orderType": order_type,
+            "quantity": effective_qty,
+            "bankMarginPortfolioId": self.bankMarginPortfolioId,
+            "investorId": self.investorId,
         }
         if order_type != "MTL":
-            price = round(price, 1)
-            data['price'] = price
+            data["price"] = round(price, 1)
 
-        try:
-            res = requests.post(url, json=data, headers=header)
-            if res.status_code != 200:
-                raise Exception(res.json())
-        except Exception as e:
-            print(f"Error opening deal ({deal_type}): {e}")
+        logger.info(
+            "Entrade placing %s order: symbol=%s qty=%s price=%s type=%s",
+            deal_type,
+            self.symbol,
+            effective_qty,
+            data.get("price"),
+            order_type,
+        )
+        return request_json(
+            self.session,
+            "POST",
+            url,
+            headers=self._auth_headers(),
+            json=data,
+            timeout=self.timeout,
+            error_cls=BrokerOrderError,
+        )
 
-    def close_all_orders(self):
-        url = "https://services.entrade.com.vn/entrade-api/derivative/orders?startIndex=1&endIndex=100&investorId=" + self.investorId
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
-        }
+    def close_all_orders(self) -> list[Any]:
+        url = f"{ENTRADE_BASE_URL}/entrade-api/derivative/orders"
+        payload = request_json(
+            self.session,
+            "GET",
+            url,
+            headers=self._auth_headers(),
+            params={
+                "startIndex": 1,
+                "endIndex": 100,
+                "investorId": self.investorId,
+            },
+            timeout=self.timeout,
+        )
+        orders = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(orders, list):
+            return []
 
-        res = requests.get(url, headers=header)
-        if "data" in res.json():
-            orders = res.json()['data']
-            if len(orders) > 0:
-                for order in orders:
-                    if (order['orderStatus'] == 'New' or order['orderStatus'] == 'Pending') and order['id']:
-                        self.cancel_order(order['id'])
+        cancelled_ids: list[Any] = []
+        for order in orders:
+            if not isinstance(order, dict):
+                continue
+            if order.get("orderStatus") in ("New", "Pending") and order.get("id"):
+                self.cancel_order(order["id"])
+                cancelled_ids.append(order["id"])
+        return cancelled_ids
 
-    def cancel_order(self, order_id):
-        url = "https://services.entrade.com.vn/entrade-api/derivative/orders/" + str(order_id)
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
-        }
-        try:
-            requests.delete(url, headers=header)
-        except:
-            print("Error while cancelling deal.")
-            exit()
+    def cancel_order(self, order_id: Any) -> Any:
+        if not order_id:
+            raise BrokerValidationError("order_id must be provided")
 
-    def pull_deal_data(self):
-        url = 'https://services.entrade.com.vn/entrade-api/derivative/deals?endIndex=100&startIndex=1&investorId=' + self.investorId
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
-        }
+        url = f"{ENTRADE_BASE_URL}/entrade-api/derivative/orders/{order_id}"
+        logger.info("Entrade cancelling order_id=%s", order_id)
+        return request_json(
+            self.session,
+            "DELETE",
+            url,
+            headers=self._auth_headers(),
+            timeout=self.timeout,
+            expect_json=False,
+            error_cls=BrokerOrderError,
+        )
 
-        try:
-            x = requests.get(url, headers=header)
-        except:
-            print("Error while pulling deal.")
-            exit()
-        data = []
-        if "data" in x.json():
-            data = x.json()['data']
-        if len(data) > 0:
-            for deal in data:
-                self.number_of_deal += 1
-                if deal['status'] == 'ACTIVE' and deal['averageCostPrice']:
-                    self.opened_qty = int(deal['openQuantity'])
-                    self.entry_price = deal['averageCostPrice']
-                    self.deal_id = deal['id']
-                    entry_time = pd.to_datetime(deal['modifiedDate']) + pd.DateOffset(hours=7)
-                    entry_time = entry_time.strftime("%Y-%m-%d %H:%M:%S")
-                    self.entry_time = entry_time
-                    if deal['side'] == LONG_DEAL_TYPE:
-                        self.is_long_open = True
-                    if deal['side'] == SHORT_DEAL_TYPE:
-                        self.is_short_open = True
-                    break
+    def pull_deal_data(self) -> dict[str, Any] | None:
+        url = f"{ENTRADE_BASE_URL}/entrade-api/derivative/deals"
+        payload = request_json(
+            self.session,
+            "GET",
+            url,
+            headers=self._auth_headers(),
+            params={
+                "endIndex": 100,
+                "startIndex": 1,
+                "investorId": self.investorId,
+            },
+            timeout=self.timeout,
+        )
+
+        data = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(data, list):
+            data = []
+
+        self.number_of_deal = len(data)
+        matched_deal: dict[str, Any] | None = None
+
+        for deal in data:
+            if not isinstance(deal, dict):
+                continue
+            if "symbol" in deal and deal["symbol"] != self.symbol:
+                continue
+            if deal.get("status") == "ACTIVE" and deal.get("averageCostPrice"):
+                matched_deal = deal
+                break
+
+        if matched_deal is None:
+            self._reset_position_state()
+            return None
+
+        self.opened_qty = int(matched_deal["openQuantity"])
+        self.entry_price = float(matched_deal["averageCostPrice"])
+        self.deal_id = matched_deal["id"]
+        entry_time = pd.to_datetime(matched_deal["modifiedDate"]) + pd.DateOffset(hours=7)
+        self.entry_time = entry_time.strftime("%Y-%m-%d %H:%M:%S")
+        side = matched_deal.get("side")
+        self.is_long_open = side == LONG_DEAL_TYPE
+        self.is_short_open = side == SHORT_DEAL_TYPE
+        return matched_deal
+
+    def set_risk_reward(self, cut_loss_rate: float | None = None) -> dict[str, Any]:
+        risk_response = self.set_risk(cut_loss_rate=cut_loss_rate)
+        reward_response = self.set_reward()
+        return {"risk": risk_response, "reward": reward_response}
+
+    def set_risk(self, cut_loss_rate: float | None = None) -> Any:
+        if not self.deal_id:
+            raise BrokerValidationError("Cannot set risk without an active deal_id")
+
+        if cut_loss_rate is None:
+            if self.entry_price <= 0 or self.force_stoploss <= 0:
+                raise BrokerValidationError(
+                    "entry_price and force_stoploss must be > 0 when cut_loss_rate is not given"
+                )
+            rate = round(abs(self.entry_price - self.force_stoploss) / self.entry_price, 4)
         else:
-            self.opened_qty = 0
-            self.is_long_open = False
-            self.is_short_open = False
-            self.entry_time = ''
+            rate = float(cut_loss_rate)
 
-    def set_risk(self):
-        deal_id = self.deal_id
-        if not deal_id or not self.take_profit or not self.force_stoploss:
-            print("Error(*) while setting stoploss & take profit.")
-            exit()
-        url = "https://services.entrade.com.vn/entrade-api/risk_configs?investorAccountId=" + self.investorId
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
-        }
-        data = {
-            'cutLossRate': 0.05,
-            'investorId': self.investorId,
-            'investorAccountId': self.investorAccountId,
-            'trailingEnabled': False
-        }
-        try:
-            res = requests.patch(url, json=data, headers=header)
-            if res.status_code != 200:
-                print(res.json())
-        except:
-            print("Error(**) while setting stoploss & take profit.")
-            exit()
+        if not (0 < rate < 1):
+            raise BrokerValidationError(f"cut_loss_rate must be between 0 and 1, got {rate}")
 
-    def set_reward(self):
-        deal_id = self.deal_id
-        if not deal_id or not self.take_profit or not self.force_stoploss:
-            print("Error(*) while setting stoploss & take profit.")
-            exit()
-        url = "https://services.entrade.com.vn/entrade-api/deal_risks"
-        header = {
-            'User-Agent': USER_AGENT,
-            'ContentType': 'application/json',
-            'Authorization': 'Bearer ' + self.bearer_token
-        }
+        url = f"{ENTRADE_BASE_URL}/entrade-api/risk_configs"
         data = {
-            'id': deal_id,
-            'takeProfitPrice': self.take_profit
+            "cutLossRate": rate,
+            "investorId": self.investorId,
+            "investorAccountId": self.investorAccountId,
+            "trailingEnabled": False,
         }
-        try:
-            res = requests.post(url, json=data, headers=header)
-            if res.status_code != 200:
-                print(res.json())
-        except:
-            print("Error(**) while setting stoploss & take profit.")
-            exit()
+
+        logger.info(
+            "Entrade setting risk config: investorAccountId=%s cutLossRate=%s",
+            self.investorAccountId,
+            rate,
+        )
+        return request_json(
+            self.session,
+            "PATCH",
+            url,
+            headers=self._auth_headers(),
+            params={"investorAccountId": self.investorAccountId},
+            json=data,
+            timeout=self.timeout,
+        )
+
+    def set_reward(self) -> Any:
+        if not self.deal_id:
+            raise BrokerValidationError("Cannot set reward without an active deal_id")
+        if self.take_profit <= 0:
+            raise BrokerValidationError("take_profit must be > 0")
+
+        url = f"{ENTRADE_BASE_URL}/entrade-api/deal_risks"
+        data = {
+            "id": self.deal_id,
+            "takeProfitPrice": round(self.take_profit, 1),
+        }
+
+        logger.info(
+            "Entrade setting take-profit: deal_id=%s takeProfitPrice=%s",
+            self.deal_id,
+            data["takeProfitPrice"],
+        )
+        return request_json(
+            self.session,
+            "POST",
+            url,
+            headers=self._auth_headers(),
+            json=data,
+            timeout=self.timeout,
+        )

@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import click
@@ -5,16 +6,21 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
+from vnbrokers.config import default_gmail_token_path, write_secret_file
+
+logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-GMAIL_DIR = Path(__file__).resolve().parent
-TOKEN_PATH = GMAIL_DIR / "token.json"
 
 
-def load_credentials(credentials_path: Path):
+def load_credentials(
+    credentials_path: Path,
+    token_path: Path | None = None,
+) -> Credentials:
+    resolved_token = (token_path or default_gmail_token_path()).expanduser()
     creds = None
-    if TOKEN_PATH.exists():
-        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
+    if resolved_token.exists():
+        creds = Credentials.from_authorized_user_file(str(resolved_token), SCOPES)
 
     if creds and creds.valid:
         return creds
@@ -27,12 +33,13 @@ def load_credentials(credentials_path: Path):
     return flow.run_local_server(port=0)
 
 
-def run(credentials_path: Path, output: Path | None = None):
-    creds = load_credentials(credentials_path)
-    token_path = output or TOKEN_PATH
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(creds.to_json())
+def run(credentials_path: Path, output: Path | None = None) -> Path:
+    token_path = (output or default_gmail_token_path()).expanduser()
+    creds = load_credentials(credentials_path, token_path=token_path)
+    write_secret_file(token_path, creds.to_json())
+    logger.info("Gmail token saved to %s", token_path)
     click.echo(f"[dnse] Gmail token saved to {token_path}")
+    return token_path
 
 
 @click.command()
@@ -50,7 +57,7 @@ def run(credentials_path: Path, output: Path | None = None):
     default=None,
     help="Path to save Gmail token.json.",
 )
-def quickstart(credentials, output):
+def quickstart(credentials: Path, output: Path | None) -> None:
     """Authorize Gmail and save token.json."""
     run(credentials, output)
 
